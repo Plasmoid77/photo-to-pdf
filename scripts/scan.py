@@ -114,6 +114,48 @@ def paper_mask(small, saturation):
     return mask
 
 
+def ruled_mask(full, small, paper):
+    """Paper that carries ruling or writing, or None.
+
+    Thin dark lines (black-hat) are averaged over about one grid cell in a frame with a fixed
+    long side; the level in the middle of the photo (the notebook) sets the threshold. The result
+    is intersected with the paper mask, so a white desk, blank or sparsely written sheets under
+    the notebook and textured wood drop out, while a pasted print inside the page is filled in.
+    """
+    import cv2
+    import numpy as np
+    h, w = full.shape[:2]
+    scale = 2200 / max(h, w)
+    work = cv2.resize(full, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(work, cv2.COLOR_RGB2GRAY)
+    lines = np.minimum(cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, np.ones((9, 9), 'uint8')), 40)
+    energy = cv2.blur(lines.astype('float32'), (31, 31))
+    eh, ew = energy.shape
+    middle = np.median(energy[eh * 3 // 8:eh * 5 // 8, ew * 3 // 8:ew * 5 // 8])
+    if middle < 1:
+        return None
+    mask = (energy > .4 * middle).astype('uint8')
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((25, 25), 'uint8'))
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+    if count < 2:
+        return None
+    mask = (labels == 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))).astype('uint8')
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((41, 41), 'uint8'))
+    mask = cv2.resize(mask * 255, (small.shape[1], small.shape[0]), interpolation=cv2.INTER_NEAREST)
+    mask = cv2.bitwise_and(mask, cv2.dilate(paper, np.ones((5, 5), 'uint8')))
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+    if count < 2:
+        return None
+    best = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    if stats[best, cv2.CC_STAT_AREA] < .08 * mask.size:
+        return None
+    contours, _ = cv2.findContours((labels == best).astype('uint8'), cv2.RETR_EXTERNAL,
+                                   cv2.CHAIN_APPROX_NONE)
+    mask = np.zeros_like(mask)
+    cv2.drawContours(mask, contours, -1, 255, -1)
+    return mask
+
+
 def outline(mask):
     import cv2
     import numpy as np
@@ -274,7 +316,7 @@ def crease(full, quad):
     return top, bottom, info, flags
 
 
-def refine(small, full, mask, quad, spread, margin=.06):
+def refine(small, full, mask, quad, spread, margin=.06, margin_ink=True):
     """Per-page quads from paper edges in the rectified draft frame.
 
     Paper-mask edge samples are snapped to the strongest step from paper to a clearly darker
@@ -361,8 +403,8 @@ def refine(small, full, mask, quad, spread, margin=.06):
         return steps, found
     def guard(line, samples, inward, name, start, stop, label):
         """Move a fitted edge outward over blue ink lying between it and the outermost paper line."""
-        if line is None:
-            return None
+        if line is None or not margin_ink:
+            return line
         a, b = line
         outward = -inward
         room = outward * (fit(*samples, inward, 5)[1] - b)
@@ -390,7 +432,7 @@ def refine(small, full, mask, quad, spread, margin=.06):
         whole_top = fit(*edge('top', mx + .04 * W, mx + .96 * W), 1)
         whole_bottom = fit(*edge('bottom', mx + .04 * W, mx + .96 * W), -1, 50)
         if max(clipped, default=0) > .2 and margin < .2:      # before the costly crease search
-            return refine(small, full, mask, quad, spread, margin + .07)
+            return refine(small, full, mask, quad, spread, margin + .07, margin_ink)
         if None not in (whole_top, whole_bottom, left, right):
             corners = [meet(whole_top, left), meet(whole_top, right),
                        meet(whole_bottom, right), meet(whole_bottom, left)]
@@ -459,7 +501,7 @@ def refine(small, full, mask, quad, spread, margin=.06):
             return None, info, flags
         pages.append((side, points))
     if max(clipped, default=0) > .2 and margin < .2:
-        return refine(small, full, mask, quad, spread, margin + .07)
+        return refine(small, full, mask, quad, spread, margin + .07, margin_ink)
     if widened:
         info = dict(info, margin_ink=widened)
     if capped:
@@ -504,7 +546,7 @@ def fold_evidence(small, quad):
     return max(broad, thin)
 
 
-def guess(image, layout):
+def guess(image, layout, ruled=False, margin_ink=True):
     """Draft per-page quads (normalized) for one photo: [(side, quad)], method, info, flags."""
     import cv2
     import numpy as np
@@ -517,6 +559,13 @@ def guess(image, layout):
         mask = paper_mask(small, saturation)
         if mask is not None:
             break
+    if mask is not None and ruled:
+        mask = ruled_mask(full, small, mask)
+        if mask is None:
+            for saturation in [60, 145]:
+                mask = paper_mask(small, saturation)
+                if mask is not None:
+                    break
     if mask is None:
         quad = np.float32([[0, 0], [1, 0], [1, 1], [0, 1]]) * norm
         method = 'full-frame-fallback'
@@ -529,7 +578,7 @@ def guess(image, layout):
     info, flags = {}, []
     if mask is not None:
         try:
-            pages, info, flags = refine(small, full, mask, quad, spread)
+            pages, info, flags = refine(small, full, mask, quad, spread, margin_ink=margin_ink)
         except (ValueError, IndexError, ZeroDivisionError, np.linalg.LinAlgError, cv2.error):
             pages = None
         if pages:
@@ -577,10 +626,10 @@ def physical_aspect(page, size):
 
 def prepare_photo(task):
     """Independent full-resolution detection; only a thumbnail crosses the process boundary."""
-    path, layout = task
+    path, layout, ruled, margin_ink = task
     image = photo(path)
     size = image.size
-    choices, method, info, flags = guess(image, layout)
+    choices, method, info, flags = guess(image, layout, ruled, margin_ink)
     checksum = digest(path)
     image.thumbnail((1100, 1100))
     return size, choices, method, info, flags, checksum, image
@@ -649,8 +698,8 @@ def prepare_jobs(sources, requested):
     return max(1, min(len(sources), cores, (memory - 384 * 1024 ** 2) // worker_bytes))
 
 
-def prepared_photos(sources, layout, jobs):
-    tasks = ((path, layout) for path in sources)
+def prepared_photos(sources, layout, jobs, ruled=False, margin_ink=True):
+    tasks = ((path, layout, ruled, margin_ink) for path in sources)
     if jobs == 1:
         for task in tasks:
             yield prepare_photo(task)
@@ -688,7 +737,8 @@ def prepare(args):
         fail(f'No supported photographs: {root}')
     pages, previews, seen, sizes = [], [], {}, {}
     jobs = prepare_jobs(sources, getattr(args, 'jobs', None))
-    results = prepared_photos(sources, args.layout, jobs)
+    results = prepared_photos(sources, args.layout, jobs, getattr(args, 'mask', 'paper') == 'ruled',
+                              getattr(args, 'margin_ink', True))
     for number, (result, path) in enumerate(zip(results, sources), 1):
         size, choices, method, info, flags, checksum, image = result
         sizes[str(path.resolve())] = size
@@ -1324,6 +1374,10 @@ def main():
     p.add_argument('--work', type=Path, required=True)
     p.add_argument('--layout', choices=['auto', 'pages', 'spreads'], default='auto')
     p.add_argument('--jobs', type=positive, help='Worker processes (default: CPU/memory limited; 1: serial)')
+    p.add_argument('--mask', choices=['paper', 'ruled'], default='paper',
+                   help='ruled: keep only paper with ruling/writing (white desk, sheets under the notebook)')
+    p.add_argument('--no-margin-ink', dest='margin_ink', action='store_false',
+                   help='Do not widen edges over pen strokes (written sheets lie next to the page)')
     p.set_defaults(run=prepare)
     p = subs.add_parser('build', help='Create PDF from visually reviewed quads')
     p.add_argument('manifest', type=Path)
