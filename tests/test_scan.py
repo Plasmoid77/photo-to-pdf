@@ -137,8 +137,8 @@ class Detection(unittest.TestCase):
     def save(self, name, image):
         Image.fromarray(image).save(self.photos / name, quality=93)
 
-    def prepare(self):
-        run('prepare', self.photos, '--work', self.tmp / 'work')
+    def prepare(self, *options):
+        run('prepare', self.photos, '--work', self.tmp / 'work', *options)
         return json.loads((self.tmp / 'work' / 'manifest.json').read_text())
 
     def test_spreads_with_and_without_shadow(self):
@@ -251,6 +251,26 @@ class Detection(unittest.TestCase):
         straight = (left[0][0] + left[3][0]) / 2 * 3200
         self.assertGreater(left_edge(plain), straight - 35)
         self.assertLess(left_edge(dated), straight - 45)
+
+    def test_no_margin_ink_keeps_the_edge_tight(self):
+        # written sheets next to the page: pen strokes beyond the edge must not pull it outward
+        image, left, _ = spread_photo(self.rng, bulge=70, date=True)
+        self.save('01-date.jpg', image)
+        page = next(p for p in self.prepare('--no-margin-ink')['pages'] if p['id'].endswith('-L'))
+        self.assertNotIn('margin_ink', page)
+        quad = np.float64(page['quad']) * [3200, 2200]
+        straight = (left[0][0] + left[3][0]) / 2 * 3200
+        self.assertGreater((quad[0][0] + quad[3][0]) / 2, straight - 35)
+
+    def test_ruled_mask_on_a_white_desk(self):
+        # paper-coloured desk and a blank sheet beside the notebook: only the ruled paper counts
+        image, left, right = spread_photo(self.rng, background=(238, 238, 236))
+        image[300:1900, 2990:3200] = (250, 250, 250)
+        self.save('01-white.jpg', image)
+        pages = {p['id'][-1]: p for p in self.prepare('--mask', 'ruled', '--layout', 'spreads')['pages']}
+        width = np.linalg.norm((left[1] - left[0]) * [3200, 2200])
+        self.assertLess(corner_error(pages['L']['quad'], left, width), 1.5)
+        self.assertLess(corner_error(pages['R']['quad'], right, width), 1.5)
 
     def test_eval_against_reference(self):
         image, left, right = spread_photo(self.rng, shadow=True)
