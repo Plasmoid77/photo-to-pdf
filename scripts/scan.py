@@ -118,9 +118,12 @@ def ruled_mask(full, small, paper):
     """Paper that carries ruling or writing, or None.
 
     Thin dark lines (black-hat) are averaged over about one grid cell in a frame with a fixed
-    long side; the level in the middle of the photo (the notebook) sets the threshold. The result
-    is intersected with the paper mask, so a white desk, blank or sparsely written sheets under
-    the notebook and textured wood drop out, while a pasted print inside the page is filled in.
+    long side. The level in the middle of the photo (the notebook) sets the threshold; when the
+    middle is not paper, the upper quartile on the paper does. Of the textured regions the one
+    covering most paper wins (wood grain or a saturated print beside the notebook lose), and it is
+    intersected with the paper mask: a white desk, blank or sparsely written sheets under the
+    notebook drop out, while a pasted print inside the page is filled in. The ruling must reach
+    the paper edge: a blank unruled border is cut off.
     """
     import cv2
     import numpy as np
@@ -131,15 +134,25 @@ def ruled_mask(full, small, paper):
     lines = np.minimum(cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, np.ones((9, 9), 'uint8')), 40)
     energy = cv2.blur(lines.astype('float32'), (31, 31))
     eh, ew = energy.shape
-    middle = np.median(energy[eh * 3 // 8:eh * 5 // 8, ew * 3 // 8:ew * 5 // 8])
-    if middle < 1:
+    sheet = cv2.resize(cv2.dilate(paper, np.ones((5, 5), 'uint8')), (ew, eh),
+                       interpolation=cv2.INTER_NEAREST) > 127
+    if sheet.sum() < 1000:
         return None
-    mask = (energy > .4 * middle).astype('uint8')
+    centre = np.zeros_like(sheet)
+    centre[eh * 3 // 8:eh * 5 // 8, ew * 3 // 8:ew * 5 // 8] = True
+    if (centre & sheet).sum() > .5 * centre.sum():
+        level = np.median(energy[centre])
+    else:
+        level = np.percentile(energy[sheet], 75)
+    if level < 1:
+        return None
+    mask = (energy > .4 * level).astype('uint8')
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((25, 25), 'uint8'))
     count, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
     if count < 2:
         return None
-    mask = (labels == 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))).astype('uint8')
+    on_paper = np.bincount(labels[sheet], minlength=count)[1:]
+    mask = (labels == 1 + int(np.argmax(on_paper))).astype('uint8')
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((41, 41), 'uint8'))
     mask = cv2.resize(mask * 255, (small.shape[1], small.shape[0]), interpolation=cv2.INTER_NEAREST)
     mask = cv2.bitwise_and(mask, cv2.dilate(paper, np.ones((5, 5), 'uint8')))
@@ -559,9 +572,11 @@ def guess(image, layout, ruled=False, margin_ink=True):
         mask = paper_mask(small, saturation)
         if mask is not None:
             break
+    fallback = []
     if mask is not None and ruled:
         mask = ruled_mask(full, small, mask)
         if mask is None:
+            fallback = ['ruled-fallback']
             for saturation in [60, 145]:
                 mask = paper_mask(small, saturation)
                 if mask is not None:
@@ -575,7 +590,7 @@ def guess(image, layout, ruled=False, margin_ink=True):
     spread = layout == 'spreads' or (layout == 'auto' and ratio > 1.25)
     if layout == 'auto' and spread:
         spread = mask is not None and fold_evidence(small, quad) >= 2.0
-    info, flags = {}, []
+    info, flags = {}, list(fallback)
     if mask is not None:
         try:
             pages, info, flags = refine(small, full, mask, quad, spread, margin_ink=margin_ink)
